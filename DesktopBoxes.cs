@@ -24,7 +24,7 @@ using VB = Microsoft.VisualBasic.FileIO;
 using WF = System.Windows.Forms;
 
 [assembly: System.Reflection.AssemblyTitle("DesktopBoxes")]
-[assembly: System.Reflection.AssemblyVersion("1.1.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.1.1.0")]
 
 namespace DesktopBoxes
 {
@@ -326,6 +326,7 @@ namespace DesktopBoxes
         [StructLayout(LayoutKind.Sequential)] public struct POINT { public int x, y; }
         [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT p);
         [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT p);
+        [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr h, uint which);
         [StructLayout(LayoutKind.Sequential)] public struct RECT { public int l, t, r, b; }
         [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
         [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
@@ -515,8 +516,11 @@ namespace DesktopBoxes
             session = pool.CreateCaptureSession(item);
             session.IsCursorCaptureEnabled = false;
             session.IsBorderRequired = false;
+            try { SlowDown(session); } catch (Exception) { /* older Windows 11: every frame is delivered, which also works */ }
             session.StartCapture();
         }
+
+        static void SlowDown(Windows.Graphics.Capture.GraphicsCaptureSession s) { s.MinUpdateInterval = TimeSpan.FromMilliseconds(30); }
 
         // Fills the buffer with the newest picture, or returns false when nothing changed on the desktop.
         public bool Next(byte[] into)
@@ -564,11 +568,18 @@ namespace DesktopBoxes
         static readonly AutoResetEvent wake = new AutoResetEvent(false);
         static readonly object gate = new object();
         static Thread worker;
-        static byte[] ready, last, blurred, eased;
+        static byte[] ready, last, blurred, eased, shown;
         static float[] level;
         static int[] sumA, sumB;                 // reused, so a live wallpaper does not fill up memory
         static int readyW, readyH;
         static bool waiting;
+        static readonly List<Int32Rect> pending = new List<Int32Rect>();   // parts changed since the last Present
+        static readonly List<IntPtr> boxes = new List<IntPtr>();
+        static int[] stamp; static int turn;     // when each pixel was last worked on
+        public static bool SkipCovered = true;   // no work for boxes hidden behind other windows
+
+        public static void Watch(IntPtr box) { lock (boxes) boxes.Add(box); }
+        public static void Unwatch(IntPtr box) { lock (boxes) boxes.Remove(box); }
         static ImageBrush grain;
 
         public static void SetActive(bool on)
@@ -582,15 +593,16 @@ namespace DesktopBoxes
         {
             DesktopCapture cap = null; byte[] px = null; int failures = 0;
             var check = Stopwatch.StartNew(); bool busy = false;
-            var since = Stopwatch.StartNew(); bool settled = true;
+            var since = Stopwatch.StartNew(); bool settled = true, have = false;
+            var areas = new List<Int32Rect>(); var places = new Dictionary<IntPtr, Native.RECT>(); var moved = new Stopwatch(); var look = new Stopwatch(); var covered = new HashSet<IntPtr>();
             while (true)
             {
                 if (!Active) { if (cap != null) { cap.Dispose(); cap = null; } Live = false; wake.WaitOne(); continue; }
                 if (failures >= 3) // no graphics card support: slow snapshots
                 {
-                    Live = false; bool moved = false;
-                    try { moved = Capture(); } catch (Exception) { /* keep the previous picture */ }
-                    wake.WaitOne(Native.FullscreenAppRunning() ? 10000 : moved ? 1000 : 3000);
+                    Live = false; bool changed = false;
+                    try { changed = Capture(); } catch (Exception) { /* keep the previous picture */ }
+                    wake.WaitOne(Native.FullscreenAppRunning() ? 10000 : changed ? 1000 : 3000);
                     continue;
                 }
                 try
@@ -600,16 +612,27 @@ namespace DesktopBoxes
                         check.Restart(); busy = cap != null && Native.FullscreenAppRunning();
                         IntPtr desk = Native.FindWindowEx(IntPtr.Zero, IntPtr.Zero, "Progman", null);
                         if (cap != null && cap.Window != desk) { cap.Dispose(); cap = null; } // Explorer restarted
-                        if (cap == null) { cap = new DesktopCapture(desk); px = new byte[cap.W * cap.H * 4]; }
+                        if (cap == null) { cap = new DesktopCapture(desk); px = new byte[cap.W * cap.H * 4]; have = false; }
                     }
                     // Leave the graphics card alone while a game or video is fullscreen.
-                    if (!busy && cap.Next(px)) { Smooth(px, cap.W, cap.H); Live = true; failures = 0; settled = false; }
-                    if (!busy && !settled && Live && since.ElapsedMilliseconds >= 30)
+                    if (busy) { wake.WaitOne(1000); continue; }
+                    if (since.ElapsedMilliseconds < 30) { wake.WaitOne(15); continue; }
+
+                    // Only the parts behind visible boxes are worked on; the whole picture while a box is being moved.
+                    bool recheck = !look.IsRunning || look.ElapsedMilliseconds > 200; if (recheck) look.Restart();
+                    if (FindAreas(cap, areas, places, covered, recheck)) moved.Restart();
+                    if (moved.IsRunning && moved.ElapsedMilliseconds < 1000) { areas.Clear(); areas.Add(new Int32Rect(0, 0, cap.W, cap.H)); settled = false; }
+                    if (areas.Count == 0) { wake.WaitOne(200); if (cap.Next(px)) have = true; settled = false; turn += 2; since.Restart(); continue; }
+
+                    if (cap.Next(px)) { have = Live = true; failures = 0; settled = false; }
+                    if (have && !settled)
                     {
-                        settled = Settle(blurred, since.Elapsed.TotalSeconds); since.Restart();
-                        Show(eased, cap.W, cap.H);
+                        double seconds = since.Elapsed.TotalSeconds; turn++; settled = true; bool visible = false;
+                        foreach (var a in areas) { Smooth(px, cap.W, cap.H, a); if (!Settle(cap.W, cap.H, a, seconds, ref visible)) settled = false; }
+                        if (visible || settled) Show(eased, cap.W, cap.H, areas);
                     }
-                    wake.WaitOne(busy ? 1000 : 15);
+                    since.Restart();
+                    wake.WaitOne(15);
                 }
                 catch (Exception)
                 {
@@ -619,31 +642,68 @@ namespace DesktopBoxes
             }
         }
 
+        // Lists the parts of the picture behind the boxes that can be seen. True when a box moved.
+        static bool FindAreas(DesktopCapture cap, List<Int32Rect> areas, Dictionary<IntPtr, Native.RECT> places, HashSet<IntPtr> covered, bool recheck)
+        {
+            Native.RECT desk; Native.GetWindowRect(cap.Window, out desk); bool moved = false; areas.Clear();
+            IntPtr[] all; lock (boxes) all = boxes.ToArray();
+            foreach (IntPtr b in all)
+            {
+                Native.RECT r, was;
+                if (!Native.IsWindowVisible(b) || !Native.GetWindowRect(b, out r)) continue;
+                if (!places.TryGetValue(b, out was) || was.l != r.l || was.t != r.t || was.r != r.r || was.b != r.b) { moved = true; places[b] = r; }
+                if (recheck) { if (SkipCovered && Covered(r, all)) covered.Add(b); else covered.Remove(b); }
+                if (covered.Contains(b)) continue;
+                const int slack = 4; // so the first step of a move already has a picture
+                int x0 = Math.Max(0, (r.l - desk.l) / Shrink - slack), y0 = Math.Max(0, (r.t - desk.t) / Shrink - slack);
+                int x1 = Math.Min(cap.W, (r.r - desk.l) / Shrink + 1 + slack), y1 = Math.Min(cap.H, (r.b - desk.t) / Shrink + 1 + slack);
+                if (x1 > x0 && y1 > y0) areas.Add(new Int32Rect(x0, y0, x1 - x0, y1 - y0));
+            }
+            return moved;
+        }
+
+        // Looks at 5 x 5 spots of a box. Covered means that other windows are in front of all of them.
+        static bool Covered(Native.RECT r, IntPtr[] all)
+        {
+            for (int i = 0; i < 25; i++)
+            {
+                var p = new Native.POINT { x = r.l + 12 + (r.r - r.l - 24) * (i % 5) / 4, y = r.t + 12 + (r.b - r.t - 24) * (i / 5) / 4 };
+                if (Array.IndexOf(all, Native.GetAncestor(Native.WindowFromPoint(p), 2)) >= 0) return false;
+            }
+            return true;
+        }
+
         // Fades towards the newest picture. Blurred, a wallpaper with blinking lights would make the
         // whole box flicker; this evens out quick changes and keeps slow movement. True when it has arrived.
-        static bool Settle(byte[] to, double seconds)
+        static bool Settle(int w, int h, Int32Rect a, double seconds, ref bool visible)
         {
-            if (level == null || level.Length != to.Length)
-            {
-                level = new float[to.Length]; eased = new byte[to.Length];
-                for (int i = 0; i < to.Length; i++) level[i] = to[i];
-            }
+            if (level == null || level.Length != w * h * 4) { level = new float[w * h * 4]; eased = new byte[level.Length]; shown = new byte[level.Length]; stamp = new int[w * h]; }
             float part = (float)(1 - Math.Exp(-seconds / 0.6)); bool there = true;
-            for (int i = 0; i < to.Length; i++)
-            {
-                float d = to[i] - level[i];
-                if (d > 0.5f || d < -0.5f) there = false;
-                level[i] += d * part; eased[i] = (byte)(level[i] + 0.5f);
-            }
+            for (int y = a.Y; y < a.Y + a.Height; y++)
+                for (int x = a.X, n = y * w + a.X; x < a.X + a.Width; x++, n++)
+                {
+                    int age = turn - stamp[n]; if (age == 0) continue; // two boxes share this spot
+                    bool stale = age > 1; stamp[n] = turn; // was out of sight: start from the real picture
+                    for (int i = n * 4; i < n * 4 + 3; i++)
+                    {
+                        float d = blurred[i] - level[i];
+                        if (stale) level[i] = blurred[i];
+                        else { if (d > 0.5f || d < -0.5f) there = false; level[i] += d * part; }
+                        byte v = (byte)(level[i] + 0.5f); eased[i] = v;
+                        int off = v - shown[i]; if (off > 1 || off < -1) visible = true; // smaller steps can not be seen
+                    }
+                }
             return there;
         }
 
-        static void Show(byte[] px, int w, int h)
+        static void Show(byte[] px, int w, int h, List<Int32Rect> parts)
         {
             lock (gate)
             {
                 if (ready == null || ready.Length != px.Length) ready = new byte[px.Length];
                 Buffer.BlockCopy(px, 0, ready, 0, px.Length); readyW = w; readyH = h; waiting = true;
+                if (shown != null && shown.Length == px.Length) Buffer.BlockCopy(px, 0, shown, 0, px.Length);
+                foreach (var p in parts) if (!pending.Contains(p)) pending.Add(p);
             }
             var c = Changed; if (c != null) c();
         }
@@ -657,7 +717,9 @@ namespace DesktopBoxes
                 waiting = false; Frames++; int w = readyW, h = readyH;
                 bool fresh = Current == null || Current.PixelWidth != w || Current.PixelHeight != h;
                 if (fresh) Current = new WriteableBitmap(w, h, 96, 96, PixelFormats.Bgr32, null);
-                Current.WritePixels(new Int32Rect(0, 0, w, h), ready, w * 4, 0);
+                if (fresh) Current.WritePixels(new Int32Rect(0, 0, w, h), ready, w * 4, 0);
+                else foreach (var p in pending) if (p.X + p.Width <= w && p.Y + p.Height <= h) Current.WritePixels(p, ready, w * 4, (p.Y * w + p.X) * 4);
+                pending.Clear();
                 return fresh;
             }
         }
@@ -690,7 +752,7 @@ namespace DesktopBoxes
                 try { for (int y = 0; y < sh; y++) Marshal.Copy(d.Scan0 + y * d.Stride, px, y * sw * 4, sw * 4); }
                 finally { small.UnlockBits(d); }
             }
-            px = Smooth(px, sw, sh);
+            var whole = new Int32Rect(0, 0, sw, sh); Smooth(px, sw, sh, whole); px = blurred;
             if (last != null && last.Length == px.Length)
             {
                 int most = 0;
@@ -698,27 +760,29 @@ namespace DesktopBoxes
                 if (most < 3) return false;
             }
             last = (byte[])px.Clone();
-            Show(px, sw, sh);
+            Show(px, sw, sh, new List<Int32Rect> { whole });
             return true;
         }
 
         // Three passes of a 5 pixel average in each direction look the same as a Gaussian blur of
         // 2.45 pixels. At 1/8 size that is the FrostyGlass BlurAmount of 20.
-        // Background thread only. The result is overwritten by the next call.
-        static byte[] Smooth(byte[] p, int w, int h)
+        // Background thread only. Fills "blurred" inside the given part.
+        static void Smooth(byte[] p, int w, int h, Int32Rect part)
         {
-            if (sumA == null || sumA.Length != p.Length) { sumA = new int[p.Length]; sumB = new int[p.Length]; blurred = new byte[p.Length]; }
+            if (blurred == null || blurred.Length != p.Length) { sumA = new int[p.Length]; sumB = new int[p.Length]; blurred = new byte[p.Length]; }
+            // The blur reaches 6 pixels, so take that much more around the part.
+            int x0 = Math.Max(0, part.X - 6), y0 = Math.Max(0, part.Y - 6), pw = Math.Min(w, part.X + part.Width + 6) - x0, ph = Math.Min(h, part.Y + part.Height + 6) - y0;
             int[] a = sumA, b = sumB;
-            for (int i = 0; i < p.Length; i++) a[i] = p[i];
+            for (int y = 0; y < ph; y++) for (int i = y * pw * 4, s = ((y + y0) * w + x0) * 4, e = i + pw * 4; i < e; i++, s++) a[i] = p[s];
             for (int pass = 0; pass < 6; pass++)
             {
                 bool across = pass < 3;
-                int lines = across ? h : w, len = across ? w : h, step = across ? 4 : w * 4, next = across ? w * 4 : 4;
+                int lines = across ? ph : pw, len = across ? pw : ph, step = across ? 4 : pw * 4, next = across ? pw * 4 : 4;
                 for (int line = 0; line < lines; line++)
                     for (int c = 0; c < 3; c++)
                     {
                         int o = line * next + c, end = o + (len - 1) * step;
-                        int sum = 3 * a[o] + a[o + step] + a[o + 2 * step];
+                        int sum = 3 * a[o] + a[Math.Min(end, o + step)] + a[Math.Min(end, o + 2 * step)];
                         for (int i = 0, at = o; i < len; i++, at += step)
                         {
                             b[at] = sum;
@@ -727,10 +791,15 @@ namespace DesktopBoxes
                     }
                 var t = a; a = b; b = t;
             }
-            var r = blurred;
-            for (int i = 0; i < r.Length; i++) r[i] = (i & 3) == 3 ? (byte)255 : (byte)((a[i] + 7812) / 15625);
-            return r;
+            for (int y = part.Y; y < part.Y + part.Height; y++)
+                for (int x = part.X; x < part.X + part.Width; x++)
+                {
+                    int i = (y * w + x) * 4, s = ((y - y0) * pw + x - x0) * 4;
+                    for (int c = 0; c < 3; c++) blurred[i + c] = (byte)((a[s + c] + 7812) / 15625);
+                    blurred[i + 3] = 255;
+                }
         }
+
         // Barely visible noise: gives the frosted texture and hides color banding.
         public static Brush Grain
         {
@@ -1023,6 +1092,7 @@ namespace DesktopBoxes
                 var h = new WindowInteropHelper(this).Handle;
                 Native.SetWindowLong(h, -20, Native.GetWindowLong(h, -20) | 0x80); // keep out of Alt+Tab
                 HwndSource.FromHwnd(h).AddHook(Hook);
+                Glass.Watch(h); Closed += delegate { Glass.Unwatch(h); };
                 Native.SetWindowPos(h, new IntPtr(1), 0, 0, 0, 0, 0x13);
             };
             DragOver += delegate(object s, DragEventArgs e)
