@@ -24,7 +24,7 @@ using VB = Microsoft.VisualBasic.FileIO;
 using WF = System.Windows.Forms;
 
 [assembly: System.Reflection.AssemblyTitle("DesktopBoxes")]
-[assembly: System.Reflection.AssemblyVersion("1.0.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.1.0.0")]
 
 namespace DesktopBoxes
 {
@@ -190,6 +190,49 @@ namespace DesktopBoxes
             double d = n; int k = 0;
             while (d >= 1024 && k < 4) { d /= 1024; k++; }
             return d.ToString(k == 0 ? "0" : "0.#") + " " + u[k];
+        }
+    }
+
+    // Reads and writes Windows shortcuts (.lnk).
+    public static class Shortcut
+    {
+        [ComImport, Guid("00021401-0000-0000-C000-000000000046")] class ShellLink { }
+        [ComImport, Guid("000214F9-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface IShellLinkW
+        {
+            void GetPath([Out, MarshalAs(UnmanagedType.LPWStr)] System.Text.StringBuilder file, int max, IntPtr data, uint flags);
+            void GetIDList(out IntPtr list); void SetIDList(IntPtr list);
+            void GetDescription([Out, MarshalAs(UnmanagedType.LPWStr)] System.Text.StringBuilder s, int max); void SetDescription([MarshalAs(UnmanagedType.LPWStr)] string s);
+            void GetWorkingDirectory([Out, MarshalAs(UnmanagedType.LPWStr)] System.Text.StringBuilder s, int max); void SetWorkingDirectory([MarshalAs(UnmanagedType.LPWStr)] string s);
+            void GetArguments([Out, MarshalAs(UnmanagedType.LPWStr)] System.Text.StringBuilder s, int max); void SetArguments([MarshalAs(UnmanagedType.LPWStr)] string s);
+            void GetHotkey(out short k); void SetHotkey(short k); void GetShowCmd(out int c); void SetShowCmd(int c);
+            void GetIconLocation([Out, MarshalAs(UnmanagedType.LPWStr)] System.Text.StringBuilder s, int max, out int index); void SetIconLocation([MarshalAs(UnmanagedType.LPWStr)] string s, int index);
+            void SetRelativePath([MarshalAs(UnmanagedType.LPWStr)] string s, uint reserved); void Resolve(IntPtr window, uint flags); void SetPath([MarshalAs(UnmanagedType.LPWStr)] string s);
+        }
+
+        public static void Create(string link, string target)
+        {
+            var l = (IShellLinkW)new ShellLink();
+            l.SetPath(target);
+            // Programs expect to start in their own folder.
+            string dir = Directory.Exists(target) ? target : Path.GetDirectoryName(target);
+            l.SetWorkingDirectory(dir);
+            ((System.Runtime.InteropServices.ComTypes.IPersistFile)l).Save(link, true);
+            Marshal.FinalReleaseComObject(l);
+        }
+
+        // Where a shortcut points, or null.
+        public static string Target(string link)
+        {
+            try
+            {
+                var l = (IShellLinkW)new ShellLink(); var s = new System.Text.StringBuilder(1024);
+                ((System.Runtime.InteropServices.ComTypes.IPersistFile)l).Load(link, 0);
+                l.GetPath(s, s.Capacity, IntPtr.Zero, 4);
+                Marshal.FinalReleaseComObject(l);
+                return s.Length == 0 ? null : s.ToString();
+            }
+            catch (Exception) { return null; }
         }
     }
 
@@ -984,7 +1027,8 @@ namespace DesktopBoxes
             };
             DragOver += delegate(object s, DragEventArgs e)
             {
-                e.Effects = e.Data.GetDataPresent(DataFormats.FileDrop) ? DragDropEffects.Copy : DragDropEffects.None;
+                e.Effects = !e.Data.GetDataPresent(DataFormats.FileDrop) ? DragDropEffects.None
+                    : DragSession.Now == null && (e.AllowedEffects & DragDropEffects.Link) != 0 ? DragDropEffects.Link : DragDropEffects.Copy;
                 e.Handled = true;
                 if (DragSession.Now != null) DragSession.Now.Enter(this);
             };
@@ -998,7 +1042,7 @@ namespace DesktopBoxes
             {
                 var files = e.Data.GetData(DataFormats.FileDrop) as string[];
                 // Always answer "copy": a "move" answer would let Explorer delete the original.
-                e.Effects = DragDropEffects.Copy; e.Handled = true;
+                e.Effects = DragSession.Now == null && (e.AllowedEffects & DragDropEffects.Link) != 0 ? DragDropEffects.Link : DragDropEffects.Copy; e.Handled = true;
                 if (DragSession.Now != null) { DragSession.Now.Land(this); return; }
                 if (files != null) Dispatcher.BeginInvoke(new Action(delegate { mgr.DropInto(Cfg, files); }));
             };
@@ -1388,7 +1432,8 @@ namespace DesktopBoxes
     public class Manager
     {
         public readonly Config Config;
-        public readonly string[] Folders;     // Folders[0] is the user's own desktop
+        public readonly string[] Folders;     // Folders[0] is the user's own desktop, the last one is Links
+        public readonly string Links;         // shortcuts to things dropped in from other places
         public readonly List<BoxWindow> Windows = new List<BoxWindow>();
         readonly List<FileSystemWatcher> watchers = new List<FileSystemWatcher>();
         readonly DispatcherTimer timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(400) };
@@ -1398,7 +1443,8 @@ namespace DesktopBoxes
 
         public Manager(Config c, string[] folders)
         {
-            Config = c; Folders = folders;
+            Links = Path.Combine(Path.GetDirectoryName(c.FilePath), "Shortcuts"); Directory.CreateDirectory(Links);
+            Config = c; Folders = folders.Concat(new[] { Links }).ToArray();
             timer.Tick += delegate { timer.Stop(); Refresh(); };
             Glass.Changed += delegate
             {
@@ -1575,7 +1621,12 @@ namespace DesktopBoxes
         {
             Try("open this item", delegate { Process.Start(new ProcessStartInfo(path) { UseShellExecute = true, WorkingDirectory = Path.GetDirectoryName(path) }); });
         }
-        public void Reveal(string path) { Try("open File Explorer", delegate { Process.Start("explorer.exe", "/select,\"" + path + "\""); }); }
+        public void Reveal(string path)
+        {
+            // For something dropped in from another place, show the real thing.
+            if (Config.Same(Path.GetDirectoryName(path), Links)) path = Shortcut.Target(path) ?? path;
+            Try("open File Explorer", delegate { Process.Start("explorer.exe", "/select,\"" + path + "\""); });
+        }
 
         public void AssignTo(BoxConfig b, IEnumerable<string> paths)
         { foreach (string p in paths) Config.Assign(p, b.Id); Save(); Refresh(); }
@@ -1601,15 +1652,17 @@ namespace DesktopBoxes
             var show = new List<string>();
             foreach (string f in files)
             {
-                string src = f.TrimEnd('\\');
+                string src = f.Length > 3 ? f.TrimEnd('\\') : f; // "F:\" is a whole drive
                 if (Folders.Any(d => Config.Same(d.TrimEnd('\\'), Path.GetDirectoryName(src)))) { show.Add(src); continue; }
-                if (string.IsNullOrEmpty(Path.GetFileName(src))) continue; // a whole drive
-                string dest = FreeName(Folders[0], Path.GetFileName(src));
-                bool ok = Try("copy this item to the Desktop", delegate
-                {
-                    if (Directory.Exists(src)) VB.FileSystem.CopyDirectory(src, dest, VB.UIOption.AllDialogs);
-                    else VB.FileSystem.CopyFile(src, dest, VB.UIOption.AllDialogs);
-                });
+                // From anywhere else: the original stays where it is and the box gets a shortcut to it.
+                bool isLink = !Directory.Exists(src) && Item.HidesExtension(src);
+                string old = isLink ? null : Directory.GetFiles(Links, "*.lnk").FirstOrDefault(l => Config.Same(Shortcut.Target(l), src));
+                if (old != null) { show.Add(old); continue; } // added before
+                string name = Path.GetFileName(src);
+                if (string.IsNullOrEmpty(name)) name = src.Length > 1 && src[1] == ':' ? "Drive " + src[0] : "Drive";
+                else if (!isLink && !Directory.Exists(src) && Path.GetExtension(src).ToLowerInvariant() == ".exe") name = Path.GetFileNameWithoutExtension(src);
+                string dest = FreeName(Links, isLink ? name : name + ".lnk");
+                bool ok = Try("add this item", delegate { if (isLink) File.Copy(src, dest); else Shortcut.Create(dest, src); });
                 if (ok) show.Add(dest);
             }
             if (show.Count > 0) AssignTo(b, show);

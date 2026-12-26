@@ -9,6 +9,7 @@ Frosted glass boxes that keep your Windows desktop tidy.
 - **Auto sort** - desktop files show up in boxes by type. The files themselves stay where they are.
 - **Live glass** - a smooth blur that follows animated wallpapers.
 - **Drag to arrange** - icons glide aside, within a box or between boxes.
+- **Add anything** - drop a program, file, folder or drive from anywhere. The original stays put, the box gets a shortcut.
 - **Snap** - drop a box on another one and it lines up beside it.
 - **Icon or list view** - with search, sorting and smooth scrolling.
 - **Clean look** - hide the buttons and file sizes, roll boxes up, pick a theme.
