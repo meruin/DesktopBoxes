@@ -1,0 +1,10 @@
+# Only the listed files are published. settings.xml holds personal file names.
+*
+!.gitignore
+!README.md
+!DesktopBoxes.cs
+!build.ps1
+!app.ico
+!docs/
+!docs/*.png
+!docs/*.gif
