@@ -3,6 +3,8 @@
 !.gitignore
 !README.md
 !DesktopBoxes.cs
+!Tools.cs
+!Settings.cs
 !build.ps1
 !app.ico
 !docs/

@@ -24,7 +24,7 @@ using VB = Microsoft.VisualBasic.FileIO;
 using WF = System.Windows.Forms;
 
 [assembly: System.Reflection.AssemblyTitle("DesktopBoxes")]
-[assembly: System.Reflection.AssemblyVersion("1.1.1.0")]
+[assembly: System.Reflection.AssemblyVersion("1.2.1.0")]
 
 namespace DesktopBoxes
 {
@@ -33,6 +33,7 @@ namespace DesktopBoxes
     {
         public string Id = Guid.NewGuid().ToString("N");
         public string Title = "New box";
+        public string Kind = "";           // "" shows files; "todo", "focus" and "time" are in Tools.cs
         public string Types = "";          // "pdf, docx", "folder", or "*" for everything else
         public string Color = "#38BDF8";
         public double X = double.NaN, Y = double.NaN, W = 310, H = 230;
@@ -63,6 +64,9 @@ namespace DesktopBoxes
         public bool HideDesktopIcons;
         public List<BoxConfig> Boxes = new List<BoxConfig>();
         public List<Assignment> Assignments = new List<Assignment>();
+        public int FocusMinutes = 25, BreakMinutes = 5, BreakReminder = 60;   // minutes; reminder 0 = never
+        public bool Sounds = true, TimePaused;
+        public List<string> TimeIgnored = new List<string>();
         public List<string> Removed = new List<string>();   // kept out of every box; the files are untouched
 
         [XmlIgnore] public string FilePath;
@@ -81,6 +85,7 @@ namespace DesktopBoxes
             }
             if (c == null) c = new Config();
             if (c.Boxes.Count == 0) c.Boxes = Defaults();
+            if (!c.Boxes.Any(b => b.Kind == "")) c.Boxes.Add(new BoxConfig("Everything else", "*", "#94A3B8", false)); // files always need a box
             c.FilePath = path;
             return c;
         }
@@ -109,15 +114,16 @@ namespace DesktopBoxes
         public BoxConfig BoxFor(string path, bool isDir)
         {
             var a = Assignments.FirstOrDefault(x => Same(x.Path, path));
+            var files = Boxes.Where(b => b.Kind == "").ToList();
             if (a != null)
             {
-                var chosen = Boxes.FirstOrDefault(b => b.Id == a.BoxId);
+                var chosen = files.FirstOrDefault(b => b.Id == a.BoxId);
                 if (chosen != null) return chosen;
             }
             string key = isDir ? "folder" : Path.GetExtension(path).TrimStart('.').ToLowerInvariant();
-            return Boxes.FirstOrDefault(b => key != "" && b.TypeList().Contains(key))
-                ?? Boxes.FirstOrDefault(b => b.TypeList().Contains("*"))
-                ?? Boxes.Last(); // never let a file silently disappear from view
+            return files.FirstOrDefault(b => key != "" && b.TypeList().Contains(key))
+                ?? files.FirstOrDefault(b => b.TypeList().Contains("*"))
+                ?? files.Last(); // never let a file silently disappear from view
         }
 
         public bool IsRemoved(string path) { return Removed.Any(p => Same(p, path)); }
@@ -381,6 +387,26 @@ namespace DesktopBoxes
         public static SolidColorBrush B(string hex) { return new SolidColorBrush(C(hex, Colors.SkyBlue)); }
         public static SolidColorBrush B(string hex, double alpha)
         { var c = C(hex, Colors.SkyBlue); c.A = (byte)(alpha * 255); return new SolidColorBrush(c); }
+
+        // The colours every window uses.
+        public static void Fill(ResourceDictionary r, Config c)
+        {
+            var t = Theme.Get(c.Theme); bool light = c.Theme == "Light";
+            r["Hover"] = B(light ? "#18000000" : t.Glass ? "#15FFFFFF" : "#22808080"); r["Select"] = B(t.Glass ? "#30FFFFFF" : "#5538BDF8");
+            r["MenuBack"] = B(t.Glass ? "#202020" : t.Back, 0.96); r["Edge"] = t.Glass ? FrostEdge() : B(t.Muted, 0.3); r["Text"] = B(t.Text); r["Muted"] = B(t.Muted);
+            r["Panel"] = B(light ? "#0C000000" : "#14FFFFFF"); r["Line"] = B(light ? "#1A000000" : "#1AFFFFFF"); r["Track"] = B(light ? "#2A000000" : "#2AFFFFFF");
+            r["Accent"] = B(light ? "#0A6FD6" : "#3FA2FF"); r["OnAccent"] = B(light ? "#FFFFFF" : "#04101F"); r["Glow"] = B(light ? "#0A6FD6" : "#3FA2FF", 0.2);
+        }
+
+        // Shows the part of the blurred wallpaper that lies exactly behind a window.
+        public static void AimGlass(Border frame, Window w)
+        {
+            var img = Glass.Current; if (img == null) { frame.Background = B("#1B1B1B", 0.9); return; }
+            var br = frame.Background as ImageBrush; if (br == null || br.IsFrozen) frame.Background = br = new ImageBrush { ViewboxUnits = BrushMappingMode.Absolute, Stretch = Stretch.Fill };
+            double sx = img.PixelWidth / SystemParameters.VirtualScreenWidth, sy = img.PixelHeight / SystemParameters.VirtualScreenHeight, high = double.IsNaN(w.Height) ? w.ActualHeight : w.Height; if (double.IsNaN(w.Left) || double.IsNaN(w.Top) || high <= 0) return;
+            var part = new Rect((w.Left - SystemParameters.VirtualScreenLeft) * sx, (w.Top - SystemParameters.VirtualScreenTop) * sy, w.Width * sx, high * sy);
+            if (br.Viewbox != part) br.Viewbox = part; if (br.ImageSource != img) br.ImageSource = img;
+        }
 
         // Border gradient of the FrostyGlass theme.
         public static Brush FrostEdge()
@@ -933,8 +959,8 @@ namespace DesktopBoxes
     // Turns mouse wheel steps into a glide.
     public class SmoothScroll
     {
-        readonly ListBox list; ScrollViewer view; double x, v, target; bool running; TimeSpan last;
-        public SmoothScroll(ListBox l)
+        readonly FrameworkElement list; ScrollViewer view; double x, v, target; bool running; TimeSpan last;
+        public SmoothScroll(FrameworkElement l)
         {
             list = l;
             l.PreviewMouseWheel += delegate(object s, MouseWheelEventArgs e) { By(-e.Delta * 0.8); e.Handled = true; };
@@ -1070,6 +1096,7 @@ namespace DesktopBoxes
         readonly Thumb grip = new Thumb();
         readonly Grid sbox = new Grid { Width = 84, Height = 22 };
         public readonly SmoothScroll Scroll;
+        public readonly ToolView Tool;       // the inside of a to-do, focus or screen time box; null for files
         FlowPanel flow;
         Point dragStart;
         Item dragItem;
@@ -1085,8 +1112,10 @@ namespace DesktopBoxes
             Resources = Look.Styles();
             Left = c.X; Top = c.Y; Width = c.W;
             Scroll = new SmoothScroll(list);
+            Tool = ToolView.Make(this, m.Tools);
             Build();
             ApplyLook();
+            if (Tool != null) AllowDrop = false;
             SourceInitialized += delegate
             {
                 var h = new WindowInteropHelper(this).Handle;
@@ -1198,17 +1227,20 @@ namespace DesktopBoxes
                 var to = mgr.Snap(this); Cfg.X = to.X; Cfg.Y = to.Y; mgr.Save();
                 GlideTo(to);
             };
-            head.MouseRightButtonUp += delegate { BoxMenu().IsOpen = true; };
+            (Tool != null ? (UIElement)root : head).MouseRightButtonUp += delegate(object s, MouseButtonEventArgs e) { if (!e.Handled) BoxMenu().IsOpen = true; };
 
             list.Background = Brushes.Transparent; list.BorderThickness = new Thickness(0); list.Margin = new Thickness(5, 0, 5, 8);
             list.SelectionMode = SelectionMode.Extended; list.ItemsSource = Items;
             ScrollViewer.SetHorizontalScrollBarVisibility(list, ScrollBarVisibility.Disabled);
             ScrollViewer.SetCanContentScroll(list, false); // scroll by pixel, not by row
             list.ItemsPanel = new ItemsPanelTemplate(new FrameworkElementFactory(typeof(FlowPanel)));
-            list.Loaded += delegate { Flow.Tile = Cfg.Grid; };
+            Action aim = delegate { if (Flow != null) Flow.Tile = Cfg.Grid; };
+            list.Loaded += delegate { aim(); };
+            list.IsVisibleChanged += delegate { Dispatcher.BeginInvoke(DispatcherPriority.Loaded, aim); }; // a rolled up box has no rows until it opens
             Grid.SetRow(list, 1); root.Children.Add(list);
             empty.Text = "empty"; empty.Margin = new Thickness(14, 4, 0, 0); empty.IsHitTestVisible = false;
             Grid.SetRow(empty, 1); root.Children.Add(empty);
+            if (Tool != null) { Grid.SetRow(Tool, 1); root.Children.Add(Tool); }
 
             grip.Width = 16; grip.Height = 16; grip.Cursor = Cursors.SizeNWSE;
             grip.HorizontalAlignment = HorizontalAlignment.Right; grip.VerticalAlignment = VerticalAlignment.Bottom;
@@ -1342,7 +1374,7 @@ namespace DesktopBoxes
             m.Items.Add(MI("Show in File Explorer", delegate { mgr.Reveal(sel[0].FullPath); }));
             m.Items.Add(new Separator());
             var to = new MenuItem { Header = "Show in box" };
-            foreach (var b in mgr.Config.Boxes)
+            foreach (var b in mgr.Config.Boxes.Where(x => x.Kind == ""))
             {
                 var target = b;
                 to.Items.Add(MI(b.Title.Replace("_", "__"), delegate { mgr.AssignTo(target, sel.Select(i => i.FullPath)); }, b == Cfg));
@@ -1362,6 +1394,18 @@ namespace DesktopBoxes
         ContextMenu BoxMenu()
         {
             var m = new ContextMenu { Resources = Resources, PlacementTarget = this, Placement = PlacementMode.MousePoint };
+            if (Tool != null)
+            {
+                Tool.Menu(m); m.Items.Add(new Separator());
+                m.Items.Add(MI("Hide lock and pin", delegate { Cfg.HideTools = !Cfg.HideTools; ApplyLook(); mgr.Save(); }, Cfg.HideTools));
+                m.Items.Add(MI("Lock position", delegate { Cfg.Locked = !Cfg.Locked; ApplyLook(); mgr.Save(); }, Cfg.Locked));
+                m.Items.Add(MI("Keep on top", delegate { Cfg.Pinned = !Cfg.Pinned; ApplyLook(); mgr.Save(); }, Cfg.Pinned));
+                m.Items.Add(MI(Cfg.Rolled ? "Unroll" : "Roll up", delegate { Cfg.Rolled = !Cfg.Rolled; ApplyLook(); mgr.Save(); }));
+                m.Items.Add(new Separator()); m.Items.Add(AddMenu());
+                var gone1 = MI("Remove this box", delegate { mgr.RemoveBox(Cfg); }); gone1.ToolTip = "What is saved in it stays, and is back when you add the box again."; m.Items.Add(gone1);
+                m.Items.Add(MI("Settings...", mgr.OpenSettings));
+                return m;
+            }
             m.Items.Add(MI("List view", delegate { Cfg.Grid = false; ApplyLook(); mgr.Save(); }, !Cfg.Grid));
             m.Items.Add(MI("Icon view", delegate { Cfg.Grid = true; ApplyLook(); mgr.Save(); }, Cfg.Grid));
             m.Items.Add(new Separator());
@@ -1399,34 +1443,27 @@ namespace DesktopBoxes
                 back.Items.Add(MI("Everything (" + gone.Count + ")", delegate { mgr.PutBack(gone); }));
                 m.Items.Add(back);
             }
+            m.Items.Add(new Separator()); m.Items.Add(AddMenu());
             m.Items.Add(MI("Settings...", mgr.OpenSettings));
             return m;
         }
 
-        // Shows the part of the blurred wallpaper that lies exactly behind this box.
-        public void AimGlass()
+        MenuItem AddMenu()
         {
-            if (!Theme.Get(mgr.Config.Theme).Glass) return;
-            var img = Glass.Current;
-            if (img == null) { frame.Background = Look.B("#1B1B1B", 0.9); return; }
-            var br = frame.Background as ImageBrush;
-            if (br == null || br.IsFrozen) frame.Background = br = new ImageBrush { ViewboxUnits = BrushMappingMode.Absolute, Stretch = Stretch.Fill };
-            double sx = img.PixelWidth / SystemParameters.VirtualScreenWidth, sy = img.PixelHeight / SystemParameters.VirtualScreenHeight;
-            var part = new Rect((Left - SystemParameters.VirtualScreenLeft) * sx, (Top - SystemParameters.VirtualScreenTop) * sy, Width * sx, Height * sy);
-            if (br.Viewbox != part) br.Viewbox = part;
-            if (br.ImageSource != img) br.ImageSource = img;
+            var add = new MenuItem { Header = "Add a box" };
+            foreach (var k in Manager.Kinds) { string kind = k.Key; add.Items.Add(MI(k.Value, delegate { mgr.AddBox(kind); })); }
+            return add;
         }
+        public void ShowCount() { count.Text = Tool == null ? Items.Count.ToString() : Tool.Count; }
+
+        public void AimGlass() { if (Theme.Get(mgr.Config.Theme).Glass) Look.AimGlass(frame, this); }
 
         public void ApplyLook()
         {
             var t = Theme.Get(mgr.Config.Theme);
             bool light = mgr.Config.Theme == "Light";
-            Resources["Hover"] = Look.B(light ? "#18000000" : t.Glass ? "#15FFFFFF" : "#22808080");
-            Resources["Select"] = Look.B(t.Glass ? "#30FFFFFF" : "#5538BDF8");
-            Resources["MenuBack"] = Look.B(t.Glass ? "#202020" : t.Back, 0.96);
-            Resources["Edge"] = t.Glass ? Look.FrostEdge() : Look.B(t.Muted, 0.3);
+            Look.Fill(Resources, mgr.Config);
             Resources["Sizes"] = Cfg.HideSizes ? Visibility.Collapsed : Visibility.Visible;
-            Resources["Text"] = Look.B(t.Text); Resources["Muted"] = Look.B(t.Muted);
             frame.CornerRadius = new CornerRadius(t.Glass ? 10 : 12);
             tint.CornerRadius = grain.CornerRadius = new CornerRadius(t.Glass ? 9 : 11);
             tint.Background = t.Glass ? Look.B(t.Back, Math.Max(0, Math.Min(1, mgr.Config.GlassTint))) : null;
@@ -1445,8 +1482,9 @@ namespace DesktopBoxes
             if (Flow != null) Flow.Tile = Cfg.Grid;
             if (Cfg.HideTools) search.Text = ""; // never leave an invisible filter on
             sbox.Visibility = lockBtn.Visibility = pinBtn.Visibility = Cfg.HideTools ? Visibility.Collapsed : Visibility.Visible;
+            if (Tool != null) { sbox.Visibility = list.Visibility = Visibility.Collapsed; Tool.Visibility = Cfg.Rolled ? Visibility.Collapsed : Visibility.Visible; Tool.Refresh(); }
             grip.Visibility = Cfg.Rolled || Cfg.Locked ? Visibility.Collapsed : Visibility.Visible;
-            list.Visibility = Cfg.Rolled ? Visibility.Collapsed : Visibility.Visible;
+            list.Visibility = Cfg.Rolled || Tool != null ? Visibility.Collapsed : Visibility.Visible;
             Height = Cfg.Rolled ? HeaderH + 2 : Cfg.H;
             Topmost = Cfg.Pinned;
             UpdateEmpty();
@@ -1454,6 +1492,7 @@ namespace DesktopBoxes
 
         public void SetItems(List<Item> items)
         {
+            if (Tool != null) return;
             IEnumerable<Item> q;
             var byName = StringComparer.CurrentCultureIgnoreCase;
             // Keep the objects of unchanged files, so selection, icons and scroll position stay put.
@@ -1486,7 +1525,7 @@ namespace DesktopBoxes
                 if (at >= 0) Items.Move(at, i); else Items.Insert(i, want[i]);
             }
             foreach (var i in want) if (keep.Contains(i.FullPath) && !list.SelectedItems.Contains(i)) list.SelectedItems.Add(i);
-            count.Text = Items.Count.ToString();
+            ShowCount();
             UpdateEmpty();
         }
 
@@ -1494,7 +1533,7 @@ namespace DesktopBoxes
         void UpdateEmpty()
         {
             empty.Text = search.Text != "" ? "no matches" : "empty";
-            empty.Visibility = Items.Count == 0 && !Cfg.Rolled ? Visibility.Visible : Visibility.Collapsed;
+            empty.Visibility = Items.Count == 0 && !Cfg.Rolled && Tool == null ? Visibility.Visible : Visibility.Collapsed;
         }
     }
 
@@ -1508,13 +1547,15 @@ namespace DesktopBoxes
         readonly List<FileSystemWatcher> watchers = new List<FileSystemWatcher>();
         readonly DispatcherTimer timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(400) };
         SettingsWindow settings;
+        public readonly Toolbox Tools;
         public bool Hidden;
         int presenting;
 
         public Manager(Config c, string[] folders)
         {
             Links = Path.Combine(Path.GetDirectoryName(c.FilePath), "Shortcuts"); Directory.CreateDirectory(Links);
-            Config = c; Folders = folders.Concat(new[] { Links }).ToArray();
+            Config = c; Prompt.Look = c; Folders = folders.Concat(new[] { Links }).ToArray();
+            Tools = new Toolbox(this, Path.GetDirectoryName(c.FilePath));
             timer.Tick += delegate { timer.Stop(); Refresh(); };
             Glass.Changed += delegate
             {
@@ -1522,7 +1563,7 @@ namespace DesktopBoxes
                 timer.Dispatcher.BeginInvoke(DispatcherPriority.Render, new Action(delegate
                 {
                     Interlocked.Exchange(ref presenting, 0);
-                    if (Glass.Present()) foreach (var w in Windows) w.AimGlass();
+                    if (Glass.Present()) { foreach (var w in Windows) w.AimGlass(); if (settings != null) settings.Aim(); }
                 }));
             };
         }
@@ -1584,8 +1625,26 @@ namespace DesktopBoxes
             foreach (var b in Config.Boxes) Windows.Add(new BoxWindow(this, b));
             Refresh();
             if (!Hidden) foreach (var w in Windows) w.Show();
-            UpdateGlass();
+            UpdateGlass(); Tools.Wake();
         }
+
+        public static readonly Dictionary<string, string> Kinds = new Dictionary<string, string> { { "", "Files" }, { "todo", "To-do list" }, { "focus", "Focus timer" }, { "time", "Screen time" } };
+        public static readonly Dictionary<string, string> Glyphs = new Dictionary<string, string> { { "todo", "\uE9D5" }, { "focus", "\uE916" }, { "time", "\uE9D9" } };
+
+        public BoxConfig AddBox(string kind)
+        {
+            var b = new BoxConfig { Kind = kind };
+            if (kind != "") { b.Title = Kinds[kind]; b.HideTools = true; }
+            if (kind == "todo") { b.Color = "#34D399"; b.H = 260; } else if (kind == "focus") { b.Color = "#FB923C"; b.H = 170; } else if (kind == "time") { b.Color = "#818CF8"; b.H = 290; }
+            Config.Boxes.Add(b); Place(); Rebuild(); Save(); if (settings != null) settings.Reload(); return b;
+        }
+        public void RemoveBox(BoxConfig b)
+        {
+            if (b.Kind == "" && Config.Boxes.Count(x => x.Kind == "") == 1) return; // files always need a box
+            Config.Boxes.Remove(b); Config.Assignments.RemoveAll(a => a.BoxId == b.Id); Rebuild(); Save(); if (settings != null) settings.Reload();
+        }
+        // Everything on disk before the program ends.
+        public void Finish() { Save(); Try("save your tasks and screen time", Tools.SaveAll); Tools.Close(); }
 
         void UpdateGlass() { Glass.SetActive(!Hidden && Theme.Get(Config.Theme).Glass); }
 
@@ -1748,7 +1807,7 @@ namespace DesktopBoxes
 
         public void Rename(Item i)
         {
-            string typed = Prompt.Ask("Rename", "New name:", i.Name);
+            string typed = Prompt.Ask("Rename", i.Name);
             if (typed != null) RenameTo(i, typed);
         }
 
@@ -1770,7 +1829,7 @@ namespace DesktopBoxes
         public void Recycle(List<Item> items)
         {
             string what = items.Count == 1 ? "\"" + items[0].Name + "\"" : items.Count + " items";
-            if (MessageBox.Show("Move " + what + " to the Recycle Bin?", "DesktopBoxes", MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes) return;
+            if (!Prompt.Sure("Move to the Recycle Bin?", what + " can be restored from there.", "Move")) return;
             foreach (var i in items)
             {
                 bool ok = Try("delete this item", delegate
@@ -1796,135 +1855,7 @@ namespace DesktopBoxes
             settings.Activate();
         }
 
-        public void ApplyLook() { foreach (var w in Windows) w.ApplyLook(); UpdateGlass(); }
-    }
-
-    // ------------------------------------------------------------------ dialogs
-    static class Prompt
-    {
-        public static string Ask(string title, string label, string value)
-        {
-            var w = new Window { Title = title, Width = 380, SizeToContent = SizeToContent.Height, ResizeMode = ResizeMode.NoResize, WindowStartupLocation = WindowStartupLocation.CenterScreen, Topmost = true };
-            var p = new StackPanel { Margin = new Thickness(16) };
-            var t = new TextBox { Text = value, Padding = new Thickness(4), Margin = new Thickness(0, 6, 0, 12) };
-            var ok = new Button { Content = "OK", IsDefault = true, Width = 80, Margin = new Thickness(0, 0, 8, 0), Padding = new Thickness(4) };
-            var no = new Button { Content = "Cancel", IsCancel = true, Width = 80, Padding = new Thickness(4) };
-            ok.Click += delegate { w.DialogResult = true; };
-            var row = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
-            row.Children.Add(ok); row.Children.Add(no);
-            p.Children.Add(new TextBlock { Text = label }); p.Children.Add(t); p.Children.Add(row);
-            w.Content = p;
-            w.Loaded += delegate { t.Focus(); int dot = value.LastIndexOf('.'); t.Select(0, dot > 0 ? dot : value.Length); };
-            return w.ShowDialog() == true ? t.Text : null;
-        }
-    }
-
-    public class SettingsWindow : Window
-    {
-        readonly Manager mgr;
-        readonly ListBox boxes = new ListBox { MinHeight = 210 };
-        readonly TextBox name = new TextBox(), types = new TextBox { TextWrapping = TextWrapping.Wrap, Height = 74, VerticalScrollBarVisibility = ScrollBarVisibility.Auto }, color = new TextBox();
-        bool loading;
-
-        public SettingsWindow(Manager m)
-        {
-            mgr = m;
-            Title = "DesktopBoxes settings"; Width = 620; SizeToContent = SizeToContent.Height; ResizeMode = ResizeMode.NoResize;
-            WindowStartupLocation = WindowStartupLocation.CenterScreen; FontFamily = new FontFamily("Segoe UI"); FontSize = 13;
-            var root = new StackPanel { Margin = new Thickness(18) };
-            Content = root;
-
-            root.Children.Add(Head("Boxes"));
-            var g = new Grid();
-            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(210) });
-            g.ColumnDefinitions.Add(new ColumnDefinition());
-            root.Children.Add(g);
-            var left = new StackPanel(); g.Children.Add(left);
-            left.Children.Add(boxes);
-            var row = new WrapPanel { Margin = new Thickness(0, 6, 0, 0) };
-            row.Children.Add(Btn("Add", delegate
-            {
-                var b = new BoxConfig(); mgr.Config.Boxes.Add(b); mgr.Place(); Changed(b, true);
-            }));
-            row.Children.Add(Btn("Remove", delegate
-            {
-                var b = Current();
-                if (b == null || mgr.Config.Boxes.Count == 1) return;
-                if (MessageBox.Show(this, "Remove the box \"" + b.Title + "\"?\n\nYour files are not touched. They will appear in another box.", "DesktopBoxes", MessageBoxButton.YesNo) != MessageBoxResult.Yes) return;
-                mgr.Config.Boxes.Remove(b); mgr.Config.Assignments.RemoveAll(a => a.BoxId == b.Id); Changed(mgr.Config.Boxes[0], true);
-            }));
-            left.Children.Add(row);
-
-            var right = new StackPanel { Margin = new Thickness(16, 0, 0, 0) }; Grid.SetColumn(right, 1); g.Children.Add(right);
-            right.Children.Add(new TextBlock { Text = "Name" }); right.Children.Add(name);
-            right.Children.Add(new TextBlock { Text = "File types (for example: pdf, docx)", Margin = new Thickness(0, 8, 0, 0) }); right.Children.Add(types);
-            right.Children.Add(new TextBlock { Text = "Use \"folder\" for folders and * for everything that has no other box. If two boxes list the same type, the first box gets it.", TextWrapping = TextWrapping.Wrap, FontSize = 11.5, Foreground = Brushes.DimGray, Margin = new Thickness(0, 3, 0, 0) });
-            right.Children.Add(new TextBlock { Text = "Color (#RRGGBB)", Margin = new Thickness(0, 8, 0, 0) }); right.Children.Add(color);
-            var apply = Btn("Apply to this box", ApplyBox); apply.HorizontalAlignment = HorizontalAlignment.Left; apply.Margin = new Thickness(0, 10, 0, 0); right.Children.Add(apply);
-
-            root.Children.Add(Head("Look"));
-            var look = new StackPanel { Orientation = Orientation.Horizontal }; root.Children.Add(look);
-            look.Children.Add(new TextBlock { Text = "Theme", VerticalAlignment = VerticalAlignment.Center });
-            var theme = new ComboBox { ItemsSource = Theme.All.Keys.ToList(), SelectedItem = mgr.Config.Theme, Width = 110, Margin = new Thickness(8, 0, 24, 0) };
-            Slider op = null;
-            look.Children.Add(theme);
-            look.Children.Add(new TextBlock { Text = "Solid background", VerticalAlignment = VerticalAlignment.Center });
-            Func<bool> glass = delegate { return Theme.Get(mgr.Config.Theme).Glass; };
-            op = new Slider { Minimum = 0, Maximum = 1, Value = glass() ? mgr.Config.GlassTint : mgr.Config.Opacity, Width = 190, Margin = new Thickness(8, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
-            op.ValueChanged += delegate { if (glass()) mgr.Config.GlassTint = op.Value; else mgr.Config.Opacity = op.Value; mgr.ApplyLook(); };
-            theme.SelectionChanged += delegate
-            {
-                mgr.Config.Theme = (string)theme.SelectedItem;
-                op.Value = glass() ? mgr.Config.GlassTint : mgr.Config.Opacity;
-                mgr.ApplyLook(); mgr.Save();
-            };
-            look.Children.Add(op);
-
-            root.Children.Add(Head("Windows"));
-            var hide = new CheckBox { Content = "Hide the normal desktop icons while DesktopBoxes is running", IsChecked = mgr.Config.HideDesktopIcons, Margin = new Thickness(0, 0, 0, 6) };
-            hide.Click += delegate { mgr.Config.HideDesktopIcons = hide.IsChecked == true; Native.ShowDesktopIcons(!mgr.Config.HideDesktopIcons); mgr.Save(); };
-            root.Children.Add(hide);
-            var auto = new CheckBox { Content = "Start DesktopBoxes when I sign in", IsChecked = Program.AutoStart };
-            auto.Click += delegate { Program.AutoStart = auto.IsChecked == true; };
-            root.Children.Add(auto);
-            var close = Btn("Close", Close); close.HorizontalAlignment = HorizontalAlignment.Right; close.IsCancel = true; root.Children.Add(close);
-
-            foreach (var t in new[] { name, types, color }) { t.Padding = new Thickness(4); t.Margin = new Thickness(0, 3, 0, 0); }
-            boxes.SelectionChanged += delegate { if (!loading) ShowBox(); };
-            Closed += delegate { mgr.Save(); };
-            Fill(mgr.Config.Boxes[0]);
-        }
-
-        static TextBlock Head(string s) { return new TextBlock { Text = s, FontSize = 16, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 12, 0, 8) }; }
-        static Button Btn(string s, Action act)
-        {
-            var b = new Button { Content = s, Padding = new Thickness(14, 4, 14, 4), Margin = new Thickness(0, 0, 6, 0) };
-            b.Click += delegate { act(); }; return b;
-        }
-        BoxConfig Current() { return boxes.SelectedIndex < 0 ? null : mgr.Config.Boxes[boxes.SelectedIndex]; }
-
-        void Fill(BoxConfig select)
-        {
-            loading = true;
-            boxes.ItemsSource = mgr.Config.Boxes.Select(b => new TextBlock { Text = b.Title }).ToList();
-            boxes.SelectedIndex = mgr.Config.Boxes.IndexOf(select);
-            loading = false;
-            ShowBox();
-        }
-        void ShowBox() { var b = Current(); if (b != null) { name.Text = b.Title; types.Text = b.Types; color.Text = b.Color; } }
-        void Changed(BoxConfig select, bool rebuild)
-        {
-            if (rebuild) mgr.Rebuild(); else { mgr.ApplyLook(); mgr.Refresh(); }
-            mgr.Save(); Fill(select);
-        }
-        void ApplyBox()
-        {
-            var b = Current(); if (b == null) return;
-            try { ColorConverter.ConvertFromString(color.Text.Trim()); }
-            catch (FormatException) { MessageBox.Show(this, "The color should look like #38BDF8.", "DesktopBoxes"); return; }
-            b.Title = name.Text.Trim() == "" ? "Box" : name.Text.Trim(); b.Types = types.Text; b.Color = color.Text.Trim();
-            Changed(b, false);
-        }
+        public void ApplyLook() { foreach (var w in Windows) w.ApplyLook(); if (settings != null) settings.Dress(); UpdateGlass(); }
     }
 
     // ------------------------------------------------------------------ start
@@ -1972,7 +1903,7 @@ namespace DesktopBoxes
                 .Select(f => Environment.GetFolderPath(f)).Where(Directory.Exists).Distinct().ToArray();
             var mgr = new Manager(cfg, dirs);
             AppDomain.CurrentDomain.UnhandledException += delegate { if (cfg.HideDesktopIcons) Native.ShowDesktopIcons(true); };
-            app.SessionEnding += delegate { mgr.Save(); };
+            app.SessionEnding += delegate { mgr.Finish(); };
             mgr.Start();
             mgr.Save();
             if (cfg.HideDesktopIcons) Native.ShowDesktopIcons(false);
@@ -1999,7 +1930,7 @@ namespace DesktopBoxes
             {
                 tray.DoubleClick += delegate { mgr.OpenSettings(); };
                 app.Run();
-                tray.Visible = false;
+                mgr.Finish(); tray.Visible = false;
             }
             Native.UnregisterHotKey(src.Handle, 1);
             if (cfg.HideDesktopIcons) Native.ShowDesktopIcons(true);
